@@ -270,6 +270,15 @@ void main() {
     expect(invoiceScreen.orderDetails?.gstin, '24ABCDE1234F1Z5');
   });
 
+  test('buildUpiPaymentUri includes UPI ID, payee name, and formatted amount',
+      () {
+    final uri = buildUpiPaymentUri(1168.5);
+    expect(
+      uri,
+      'upi://pay?pa=9911952057@KKBK0002791.ifsc.npci&pn=R.K.Manufactures&am=1168.50&cu=INR',
+    );
+  });
+
   test('buildInvoicePdf generates valid PDF bytes with order details and GST',
       () async {
     final bytes = await buildInvoicePdf(
@@ -306,7 +315,7 @@ void main() {
     expect(String.fromCharCodes(bytes.take(4)), '%PDF');
   });
 
-  testWidgets('InvoicePreviewScreen displays share and print options',
+  testWidgets('InvoicePreviewScreen hides header share/print and shows PdfPreview',
       (WidgetTester tester) async {
     final bytes = await buildInvoicePdf(
       items: const [
@@ -333,7 +342,7 @@ void main() {
     await tester.pump();
 
     expect(find.text('Invoice Preview'), findsOneWidget);
-    expect(find.byTooltip('Share PDF'), findsOneWidget);
-    expect(find.byTooltip('Print PDF'), findsOneWidget);
+    expect(find.byTooltip('Share PDF'), findsNothing);
+    expect(find.byTooltip('Print PDF'), findsNothing);
   });
 }

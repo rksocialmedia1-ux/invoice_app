@@ -23,6 +23,26 @@ class CompanyDetails {
   static const String state = 'Gujarat';
 }
 
+/// Bank and UPI payment details printed on the invoice footer section.
+class BankDetails {
+  const BankDetails._();
+
+  static const String bankName =
+      'Kotak Mahindra Bank Limited, Bhakti Nagar Branch';
+  static const String accountNo = '9911952057';
+  static const String ifscCode = 'KKBK0002791';
+  static const String accountHolderName = 'R.K.Manufactures';
+  static const String upiId = '9911952057@KKBK0002791.ifsc.npci';
+}
+
+/// Builds a standard NPCI UPI payment URI for the QR code scanner.
+String buildUpiPaymentUri(double amount) {
+  return 'upi://pay?pa=${BankDetails.upiId}'
+      '&pn=${Uri.encodeComponent(BankDetails.accountHolderName)}'
+      '&am=${amount.toStringAsFixed(2)}'
+      '&cu=INR';
+}
+
 /// Represents a single product line item on an invoice.
 class InvoiceItem {
   const InvoiceItem({
@@ -65,14 +85,21 @@ Future<Uint8List> buildInvoicePdf({
   final grandTotal = items.fold<double>(0, (sum, item) => sum + item.total);
   final totalQuantity = items.fold<int>(0, (sum, item) => sum + item.quantity);
   final formattedDate =
-      '${invoiceDate.year}-${invoiceDate.month.toString().padLeft(2, '0')}-${invoiceDate.day.toString().padLeft(2, '0')}';
-  final invoiceNumber =
-      'INV-${invoiceDate.millisecondsSinceEpoch.toString().substring(7)}';
+      '${invoiceDate.day.toString().padLeft(2, '0')}-${invoiceDate.month.toString().padLeft(2, '0')}-${invoiceDate.year}';
 
   doc.addPage(
     pw.MultiPage(
       pageFormat: PdfPageFormat.a4,
       margin: const pw.EdgeInsets.all(32),
+      footer: (pw.Context context) {
+        if (context.pageNumber != context.pagesCount) {
+          return pw.SizedBox.shrink();
+        }
+        return pw.Padding(
+          padding: const pw.EdgeInsets.only(top: 12),
+          child: _buildPaymentDetailsSection(grandTotal),
+        );
+      },
       build: (pw.Context context) => [
         pw.Center(
           child: pw.Text(
@@ -134,11 +161,6 @@ Future<Uint8List> buildInvoicePdf({
               crossAxisAlignment: pw.CrossAxisAlignment.end,
               children: [
                 pw.Text(
-                  'Invoice #: $invoiceNumber',
-                  style: const pw.TextStyle(fontSize: 10.5),
-                ),
-                pw.SizedBox(height: 3),
-                pw.Text(
                   'Date: $formattedDate',
                   style: const pw.TextStyle(fontSize: 10.5),
                 ),
@@ -146,10 +168,8 @@ Future<Uint8List> buildInvoicePdf({
             ),
           ],
         ),
-        pw.SizedBox(height: 16),
-        pw.Divider(color: PdfColors.grey400),
         if (orderDetails != null) ...[
-          pw.SizedBox(height: 12),
+          pw.SizedBox(height: 14),
           _buildOrderDetailsSection(orderDetails),
         ],
         pw.SizedBox(height: 16),
@@ -277,7 +297,9 @@ Future<Uint8List> buildInvoicePdf({
   return doc.save();
 }
 
-pw.Widget _buildOrderDetailsSection(OrderDetails details) {
+pw.Widget _buildPaymentDetailsSection(double grandTotal) {
+  final upiData = buildUpiPaymentUri(grandTotal);
+
   return pw.Container(
     padding: const pw.EdgeInsets.all(10),
     decoration: pw.BoxDecoration(
@@ -285,73 +307,165 @@ pw.Widget _buildOrderDetailsSection(OrderDetails details) {
       borderRadius: pw.BorderRadius.circular(4),
     ),
     child: pw.Row(
-      crossAxisAlignment: pw.CrossAxisAlignment.start,
+      crossAxisAlignment: pw.CrossAxisAlignment.center,
       children: [
         pw.Expanded(
           child: pw.Column(
             crossAxisAlignment: pw.CrossAxisAlignment.start,
             children: [
               pw.Text(
-                'ORDER FROM',
+                'BANK DETAILS',
                 style: pw.TextStyle(
                   fontSize: 9,
                   fontWeight: pw.FontWeight.bold,
                   color: PdfColors.deepPurple800,
                 ),
               ),
-              pw.SizedBox(height: 4),
+              pw.SizedBox(height: 5),
+              _detailRow('Bank Name', BankDetails.bankName),
+              _detailRow("A/C Holder's Name", BankDetails.accountHolderName),
+              _detailRow('Account No', BankDetails.accountNo),
+              _detailRow('IFSC Code', BankDetails.ifscCode),
+            ],
+          ),
+        ),
+        pw.SizedBox(width: 14),
+        pw.Container(
+          padding: const pw.EdgeInsets.all(6),
+          decoration: pw.BoxDecoration(
+            color: PdfColors.grey50,
+            border: pw.Border.all(color: PdfColors.grey300),
+            borderRadius: pw.BorderRadius.circular(4),
+          ),
+          child: pw.Column(
+            mainAxisSize: pw.MainAxisSize.min,
+            children: [
               pw.Text(
-                details.companyName,
+                'SCAN TO PAY',
                 style: pw.TextStyle(
-                  fontSize: 10.5,
+                  fontSize: 7.5,
                   fontWeight: pw.FontWeight.bold,
+                  color: PdfColors.deepPurple800,
                 ),
               ),
-              pw.SizedBox(height: 2),
-              pw.Text(
-                details.address,
-                style: const pw.TextStyle(fontSize: 9.5),
-              ),
-              pw.SizedBox(height: 2),
-              pw.Text(
-                'Contact No: ${details.contactNo}',
-                style: const pw.TextStyle(fontSize: 9.5),
-              ),
-              if (details.gstin.isNotEmpty) ...[
-                pw.SizedBox(height: 2),
-                pw.Text(
-                  'GSTIN: ${details.gstin}',
-                  style: const pw.TextStyle(fontSize: 9.5),
-                ),
-              ],
-              pw.SizedBox(height: 2),
-              pw.Text(
-                'State: ${details.state}',
-                style: const pw.TextStyle(fontSize: 9.5),
+              pw.SizedBox(height: 4),
+              pw.BarcodeWidget(
+                barcode: pw.Barcode.qrCode(),
+                data: upiData,
+                width: 64,
+                height: 64,
               ),
             ],
           ),
         ),
-        pw.SizedBox(width: 20),
-        pw.Expanded(
-          child: pw.Column(
-            crossAxisAlignment: pw.CrossAxisAlignment.start,
-            children: [
-              pw.Text(
-                'SHIP TO',
-                style: pw.TextStyle(
-                  fontSize: 9,
-                  fontWeight: pw.FontWeight.bold,
-                  color: PdfColors.deepPurple800,
-                ),
-              ),
-              pw.SizedBox(height: 4),
-              pw.Text(
-                details.shipToAddress,
-                style: const pw.TextStyle(fontSize: 9.5),
-              ),
-            ],
+      ],
+    ),
+  );
+}
+
+pw.Widget _detailRow(String label, String value) {
+  return pw.Padding(
+    padding: const pw.EdgeInsets.only(bottom: 3),
+    child: pw.RichText(
+      text: pw.TextSpan(
+        style: const pw.TextStyle(fontSize: 9, color: PdfColors.grey900),
+        children: [
+          pw.TextSpan(
+            text: '$label: ',
+            style: pw.TextStyle(fontWeight: pw.FontWeight.bold),
           ),
+          pw.TextSpan(text: value),
+        ],
+      ),
+    ),
+  );
+}
+
+pw.Widget _buildOrderDetailsSection(OrderDetails details) {
+  return pw.Container(
+    decoration: pw.BoxDecoration(
+      border: pw.Border.all(color: PdfColors.grey300),
+      borderRadius: pw.BorderRadius.circular(4),
+    ),
+    child: pw.Table(
+      border: const pw.TableBorder(
+        verticalInside: pw.BorderSide(color: PdfColors.grey300),
+      ),
+      columnWidths: const {
+        0: pw.FlexColumnWidth(1),
+        1: pw.FlexColumnWidth(1),
+      },
+      children: [
+        pw.TableRow(
+          children: [
+            pw.Padding(
+              padding: const pw.EdgeInsets.all(10),
+              child: pw.Column(
+                crossAxisAlignment: pw.CrossAxisAlignment.start,
+                children: [
+                  pw.Text(
+                    'ORDER FROM',
+                    style: pw.TextStyle(
+                      fontSize: 9,
+                      fontWeight: pw.FontWeight.bold,
+                      color: PdfColors.deepPurple800,
+                    ),
+                  ),
+                  pw.SizedBox(height: 4),
+                  pw.Text(
+                    details.companyName,
+                    style: pw.TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: pw.FontWeight.bold,
+                    ),
+                  ),
+                  pw.SizedBox(height: 2),
+                  pw.Text(
+                    details.address,
+                    style: const pw.TextStyle(fontSize: 9.5),
+                  ),
+                  pw.SizedBox(height: 2),
+                  pw.Text(
+                    'Contact No: ${details.contactNo}',
+                    style: const pw.TextStyle(fontSize: 9.5),
+                  ),
+                  if (details.gstin.isNotEmpty) ...[
+                    pw.SizedBox(height: 2),
+                    pw.Text(
+                      'GSTIN: ${details.gstin}',
+                      style: const pw.TextStyle(fontSize: 9.5),
+                    ),
+                  ],
+                  pw.SizedBox(height: 2),
+                  pw.Text(
+                    'State: ${details.state}',
+                    style: const pw.TextStyle(fontSize: 9.5),
+                  ),
+                ],
+              ),
+            ),
+            pw.Padding(
+              padding: const pw.EdgeInsets.all(10),
+              child: pw.Column(
+                crossAxisAlignment: pw.CrossAxisAlignment.start,
+                children: [
+                  pw.Text(
+                    'SHIP TO',
+                    style: pw.TextStyle(
+                      fontSize: 9,
+                      fontWeight: pw.FontWeight.bold,
+                      color: PdfColors.deepPurple800,
+                    ),
+                  ),
+                  pw.SizedBox(height: 4),
+                  pw.Text(
+                    details.shipToAddress,
+                    style: const pw.TextStyle(fontSize: 9.5),
+                  ),
+                ],
+              ),
+            ),
+          ],
         ),
       ],
     ),
