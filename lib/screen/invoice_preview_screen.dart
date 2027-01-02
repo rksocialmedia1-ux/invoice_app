@@ -1,6 +1,8 @@
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:invoice_app/screen/order_detail_screen.dart';
+import 'package:invoice_app/utils/pdf_downloader.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pdf/pdf.dart';
 import 'package:printing/printing.dart';
@@ -14,6 +16,21 @@ class InvoicePreviewScreen extends StatelessWidget {
 
   final Uint8List pdfBytes;
   final String fileName;
+
+  Future<void> _downloadPdf(BuildContext context) async {
+    try {
+      await downloadPdfBytes(pdfBytes, fileName);
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Invoice downloaded')),
+      );
+    } catch (e) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Failed to download PDF: $e')),
+      );
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -38,11 +55,22 @@ class InvoicePreviewScreen extends StatelessWidget {
         body: PdfPreview(
           build: (PdfPageFormat format) async => pdfBytes,
           pdfFileName: fileName,
+          maxPageWidth: kIsWeb ? 520 : null,
+          dpi: kIsWeb ? 216 : null,
           allowPrinting: true,
-          allowSharing: true,
+          allowSharing: !kIsWeb,
           canChangePageFormat: false,
           canChangeOrientation: false,
           canDebug: false,
+          actions: kIsWeb
+              ? [
+                  PdfPreviewAction(
+                    icon: const Icon(Icons.download),
+                    onPressed: (context, build, pageFormat) =>
+                        _downloadPdf(context),
+                  ),
+                ]
+              : null,
           shareActionExtraSubject: 'Invoice',
           shareActionExtraBody: 'Please find the attached invoice.',
           onShared: (context) {
