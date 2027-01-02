@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:invoice_app/models/order_details_model.dart';
 import 'package:invoice_app/models/product_model.dart';
 import 'package:invoice_app/screen/invoice_preview_screen.dart';
+import 'package:invoice_app/services/invoice_service.dart';
 import 'package:invoice_app/services/product_service.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pdf/pdf.dart';
@@ -77,6 +78,7 @@ String _formatGstRate(double gst) {
 Future<Uint8List> buildInvoicePdf({
   required List<InvoiceItem> items,
   OrderDetails? orderDetails,
+  String? invoiceId,
   DateTime? date,
   pw.ThemeData? theme,
 }) async {
@@ -84,8 +86,7 @@ Future<Uint8List> buildInvoicePdf({
   final invoiceDate = date ?? DateTime.now();
   final grandTotal = items.fold<double>(0, (sum, item) => sum + item.total);
   final totalQuantity = items.fold<int>(0, (sum, item) => sum + item.quantity);
-  final formattedDate =
-      '${invoiceDate.day.toString().padLeft(2, '0')}-${invoiceDate.month.toString().padLeft(2, '0')}-${invoiceDate.year}';
+  final formattedDate = InvoiceService.formatDate(invoiceDate);
 
   doc.addPage(
     pw.MultiPage(
@@ -160,6 +161,16 @@ Future<Uint8List> buildInvoicePdf({
             pw.Column(
               crossAxisAlignment: pw.CrossAxisAlignment.end,
               children: [
+                if (invoiceId != null && invoiceId.isNotEmpty) ...[
+                  pw.Text(
+                    'Invoice ID: $invoiceId',
+                    style: pw.TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: pw.FontWeight.bold,
+                    ),
+                  ),
+                  pw.SizedBox(height: 3),
+                ],
                 pw.Text(
                   'Date: $formattedDate',
                   style: const pw.TextStyle(fontSize: 10.5),
@@ -535,10 +546,12 @@ class InvoiceDetailScreen extends StatefulWidget {
     super.key,
     this.orderDetails,
     this.productService,
+    this.invoiceService,
   });
 
   final OrderDetails? orderDetails;
   final ProductService? productService;
+  final InvoiceService? invoiceService;
 
   @override
   State<InvoiceDetailScreen> createState() => _InvoiceDetailScreenState();
@@ -551,6 +564,7 @@ class _InvoiceDetailScreenState extends State<InvoiceDetailScreen> {
   final _priceController = TextEditingController();
 
   late final ProductService _productService;
+  late final InvoiceService _invoiceService;
   final List<InvoiceItem> _items = [];
 
   List<Product> _products = const [];
@@ -570,6 +584,7 @@ class _InvoiceDetailScreenState extends State<InvoiceDetailScreen> {
   void initState() {
     super.initState();
     _productService = widget.productService ?? ProductService();
+    _invoiceService = widget.invoiceService ?? InvoiceService();
     _loadProducts();
   }
 
@@ -581,14 +596,18 @@ class _InvoiceDetailScreenState extends State<InvoiceDetailScreen> {
     super.dispose();
   }
 
-  Future<void> _loadProducts() async {
-    setState(() {
-      _isLoadingProducts = true;
-      _loadProductsError = null;
-    });
+  Future<void> _loadProducts({bool forceRefresh = false}) async {
+    if (!_isLoadingProducts || _loadProductsError != null) {
+      setState(() {
+        _isLoadingProducts = true;
+        _loadProductsError = null;
+      });
+    }
 
     try {
-      final products = await _productService.fetchProducts();
+      final products = await _productService.fetchProducts(
+        forceRefresh: forceRefresh,
+      );
       if (!mounted) return;
 
       final entries = products
@@ -725,19 +744,61 @@ class _InvoiceDetailScreenState extends State<InvoiceDetailScreen> {
     });
 
     try {
+      final now = DateTime.now();
+      final itemPayloads = [
+        for (var i = 0; i < _items.length; i++)
+          InvoiceItemPayload(
+            srNo: i + 1,
+            category: _items[i].category ?? '',
+            modelName: _items[i].productName,
+            hsnSac: _items[i].hsnSac,
+            quantity: _items[i].quantity,
+            unitPrice: _items[i].price,
+            taxableAmount: _items[i].taxableAmount,
+            gstRate: _items[i].gst,
+            gstAmount: _items[i].gstAmount,
+            lineTotal: _items[i].total,
+          ),
+      ];
+
+      String invoiceId;
+      bool savedToSheet = true;
+      try {
+        invoiceId = await _invoiceService.saveInvoice(
+          date: now,
+          orderDetails: widget.orderDetails,
+          items: itemPayloads,
+        );
+      } catch (e) {
+        savedToSheet = false;
+        invoiceId = InvoiceService.generateFallbackInvoiceId(now);
+      }
+
       final theme = await _loadUnicodePdfTheme();
       final pdfBytes = await buildInvoicePdf(
         items: List.unmodifiable(_items),
         orderDetails: widget.orderDetails,
+        invoiceId: invoiceId,
+        date: now,
         theme: theme,
       );
-      final timestamp = DateTime.now().millisecondsSinceEpoch;
       if (!mounted) return;
+      if (!savedToSheet) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Could not save to Google Sheet; generated PDF with local ID.',
+            ),
+          ),
+        );
+      }
+      final safeFileName =
+          invoiceId.toLowerCase().replaceAll(RegExp(r'[^a-z0-9_-]'), '_');
       await Navigator.of(context).push(
         MaterialPageRoute<void>(
           builder: (_) => InvoicePreviewScreen(
             pdfBytes: pdfBytes,
-            fileName: 'invoice_$timestamp.pdf',
+            fileName: '$safeFileName.pdf',
           ),
         ),
       );
@@ -776,183 +837,191 @@ class _InvoiceDetailScreenState extends State<InvoiceDetailScreen> {
                 children: [
                   Form(
                     key: _formKey,
-                    child: Card(
-                      elevation: 0,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        side: BorderSide(color: colorScheme.outlineVariant),
-                      ),
-                      child: Padding(
-                        padding: const EdgeInsets.all(16),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                Text(
-                                  'Add Product',
-                                  style: textTheme.titleMedium?.copyWith(
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                                if (_products.isNotEmpty)
+                            Text(
+                              'Add Product',
+                              style: textTheme.titleMedium?.copyWith(
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            if (_products.isNotEmpty)
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
                                   Text(
                                     '${_products.length} products',
                                     style: textTheme.bodySmall?.copyWith(
                                       color: colorScheme.onSurfaceVariant,
                                     ),
                                   ),
-                              ],
-                            ),
-                            const SizedBox(height: 14),
-                            DropdownMenu<Product>(
-                              controller: _productController,
-                              enabled: !_isLoadingProducts &&
-                                  _loadProductsError == null,
-                              expandedInsets: EdgeInsets.zero,
-                              enableFilter: true,
-                              enableSearch: true,
-                              requestFocusOnTap: true,
-                              label: const Text('Product Name'),
-                              hintText: _isLoadingProducts
-                                  ? 'Loading products...'
-                                  : 'Search by model or category',
-                              leadingIcon: const Icon(
-                                Icons.inventory_2_outlined,
-                              ),
-                              trailingIcon: _isLoadingProducts
-                                  ? const SizedBox(
-                                      width: 18,
-                                      height: 18,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                      ),
-                                    )
-                                  : null,
-                              errorText: _productError,
-                              menuHeight: 300,
-                              dropdownMenuEntries: _menuEntries,
-                              filterCallback: (entries, filter) {
-                                final query = filter.trim().toLowerCase();
-                                if (query.isEmpty) return entries;
-                                return entries.where((entry) {
-                                  return entry.value.modelName
-                                          .toLowerCase()
-                                          .contains(query) ||
-                                      entry.value.category
-                                          .toLowerCase()
-                                          .contains(query);
-                                }).toList();
-                              },
-                              onSelected: (value) {
-                                setState(() {
-                                  _selectedProduct = value;
-                                  _productError = null;
-                                });
-                              },
-                            ),
-                            if (_loadProductsError != null) ...[
-                              const SizedBox(height: 8),
-                              Row(
-                                children: [
-                                  Expanded(
-                                    child: Text(
-                                      _loadProductsError!,
-                                      style: textTheme.bodySmall?.copyWith(
-                                        color: colorScheme.error,
-                                      ),
+                                  IconButton(
+                                    icon: const Icon(
+                                      Icons.refresh,
+                                      size: 18,
                                     ),
-                                  ),
-                                  TextButton.icon(
-                                    onPressed: _loadProducts,
-                                    icon: const Icon(Icons.refresh, size: 18),
-                                    label: const Text('Retry'),
+                                    tooltip: 'Refresh products',
+                                    visualDensity: VisualDensity.compact,
+                                    onPressed: () => _loadProducts(
+                                      forceRefresh: true,
+                                    ),
                                   ),
                                 ],
                               ),
+                          ],
+                        ),
+                        const SizedBox(height: 14),
+                        DropdownMenu<Product>(
+                          controller: _productController,
+                          enabled: !_isLoadingProducts &&
+                              _loadProductsError == null,
+                          expandedInsets: EdgeInsets.zero,
+                          enableFilter: true,
+                          enableSearch: true,
+                          requestFocusOnTap: true,
+                          label: const Text('Product Name'),
+                          hintText: _isLoadingProducts
+                              ? 'Loading products...'
+                              : 'Search by model or category',
+                          leadingIcon: const Icon(
+                            Icons.inventory_2_outlined,
+                          ),
+                          trailingIcon: _isLoadingProducts
+                              ? const SizedBox(
+                                  width: 18,
+                                  height: 18,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : null,
+                          errorText: _productError,
+                          menuHeight: 300,
+                          dropdownMenuEntries: _menuEntries,
+                          filterCallback: (entries, filter) {
+                            final query = filter.trim().toLowerCase();
+                            if (query.isEmpty) return entries;
+                            return entries.where((entry) {
+                              return entry.value.modelName
+                                      .toLowerCase()
+                                      .contains(query) ||
+                                  entry.value.category
+                                      .toLowerCase()
+                                      .contains(query);
+                            }).toList();
+                          },
+                          onSelected: (value) {
+                            setState(() {
+                              _selectedProduct = value;
+                              _productError = null;
+                            });
+                          },
+                        ),
+                        if (_loadProductsError != null) ...[
+                          const SizedBox(height: 8),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  _loadProductsError!,
+                                  style: textTheme.bodySmall?.copyWith(
+                                    color: colorScheme.error,
+                                  ),
+                                ),
+                              ),
+                              TextButton.icon(
+                                onPressed: () => _loadProducts(
+                                  forceRefresh: true,
+                                ),
+                                icon: const Icon(Icons.refresh, size: 18),
+                                label: const Text('Retry'),
+                              ),
                             ],
-                            const SizedBox(height: 14),
-                            Row(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Expanded(
-                                  child: TextFormField(
-                                    controller: _quantityController,
-                                    keyboardType: TextInputType.number,
-                                    inputFormatters: [
-                                      FilteringTextInputFormatter.digitsOnly,
-                                    ],
-                                    decoration: const InputDecoration(
-                                      labelText: 'Quantity',
-                                      hintText: 'Qty',
-                                      border: OutlineInputBorder(),
-                                      prefixIcon: Icon(Icons.numbers),
-                                    ),
-                                    validator: (value) {
-                                      final text = value?.trim() ?? '';
-                                      if (text.isEmpty) {
-                                        return 'Enter quantity';
-                                      }
-                                      final qty = int.tryParse(text);
-                                      if (qty == null || qty <= 0) {
-                                        return 'Must be > 0';
-                                      }
-                                      return null;
-                                    },
-                                  ),
+                          ),
+                        ],
+                        const SizedBox(height: 14),
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Expanded(
+                              child: TextFormField(
+                                controller: _quantityController,
+                                keyboardType: TextInputType.number,
+                                inputFormatters: [
+                                  FilteringTextInputFormatter.digitsOnly,
+                                ],
+                                decoration: const InputDecoration(
+                                  labelText: 'Quantity',
+                                  hintText: 'Qty',
+                                  border: OutlineInputBorder(),
+                                  prefixIcon: Icon(Icons.numbers),
                                 ),
-                                const SizedBox(width: 12),
-                                Expanded(
-                                  child: TextFormField(
-                                    controller: _priceController,
-                                    keyboardType:
-                                        const TextInputType.numberWithOptions(
-                                      decimal: true,
-                                    ),
-                                    inputFormatters: [
-                                      FilteringTextInputFormatter.allow(
-                                        RegExp(r'^\d*\.?\d{0,2}'),
-                                      ),
-                                    ],
-                                    decoration: const InputDecoration(
-                                      labelText: 'Price',
-                                      hintText: 'Unit price',
-                                      border: OutlineInputBorder(),
-                                      prefixIcon: Icon(Icons.payments_outlined),
-                                    ),
-                                    validator: (value) {
-                                      final text = value?.trim() ?? '';
-                                      if (text.isEmpty) {
-                                        return 'Enter price';
-                                      }
-                                      final price = double.tryParse(text);
-                                      if (price == null || price <= 0) {
-                                        return 'Must be > 0';
-                                      }
-                                      return null;
-                                    },
-                                  ),
-                                ),
-                              ],
+                                validator: (value) {
+                                  final text = value?.trim() ?? '';
+                                  if (text.isEmpty) {
+                                    return 'Enter quantity';
+                                  }
+                                  final qty = int.tryParse(text);
+                                  if (qty == null || qty <= 0) {
+                                    return 'Must be > 0';
+                                  }
+                                  return null;
+                                },
+                              ),
                             ),
-                            const SizedBox(height: 16),
-                            FilledButton.tonalIcon(
-                              onPressed: _addItem,
-                              icon: const Icon(Icons.add),
-                              label: const Text('Add Product'),
-                              style: FilledButton.styleFrom(
-                                padding: const EdgeInsets.symmetric(
-                                  vertical: 12,
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: TextFormField(
+                                controller: _priceController,
+                                keyboardType:
+                                    const TextInputType.numberWithOptions(
+                                  decimal: true,
                                 ),
+                                inputFormatters: [
+                                  FilteringTextInputFormatter.allow(
+                                    RegExp(r'^\d*\.?\d{0,2}'),
+                                  ),
+                                ],
+                                decoration: const InputDecoration(
+                                  labelText: 'Price',
+                                  hintText: 'Unit price',
+                                  border: OutlineInputBorder(),
+                                  prefixIcon: Icon(Icons.payments_outlined),
+                                ),
+                                validator: (value) {
+                                  final text = value?.trim() ?? '';
+                                  if (text.isEmpty) {
+                                    return 'Enter price';
+                                  }
+                                  final price = double.tryParse(text);
+                                  if (price == null || price <= 0) {
+                                    return 'Must be > 0';
+                                  }
+                                  return null;
+                                },
                               ),
                             ),
                           ],
                         ),
-                      ),
+                        const SizedBox(height: 16),
+                        FilledButton.tonalIcon(
+                          onPressed: _addItem,
+                          icon: const Icon(Icons.add),
+                          label: const Text('Add Product'),
+                          style: FilledButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(
+                              vertical: 12,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
-                  const SizedBox(height: 20),
+                  const Divider(height: 36),
                   Text(
                     'Invoice Items (${_items.length})',
                     style: textTheme.titleMedium?.copyWith(
@@ -961,14 +1030,10 @@ class _InvoiceDetailScreenState extends State<InvoiceDetailScreen> {
                   ),
                   const SizedBox(height: 8),
                   if (_items.isEmpty)
-                    Container(
+                    Padding(
                       padding: const EdgeInsets.symmetric(
-                        vertical: 28,
-                        horizontal: 16,
-                      ),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: colorScheme.outlineVariant),
+                        vertical: 24,
+                        horizontal: 12,
                       ),
                       child: Text(
                         'No products added yet. Search a product, enter quantity and price, then tap Add Product.',
@@ -979,64 +1044,50 @@ class _InvoiceDetailScreenState extends State<InvoiceDetailScreen> {
                       ),
                     )
                   else
-                    Card(
-                      elevation: 0,
-                      clipBehavior: Clip.antiAlias,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        side: BorderSide(color: colorScheme.outlineVariant),
-                      ),
-                      child: ListView.separated(
-                        shrinkWrap: true,
-                        physics: const NeverScrollableScrollPhysics(),
-                        itemCount: _items.length,
-                        separatorBuilder: (context, index) =>
-                            const Divider(height: 1),
-                        itemBuilder: (context, index) {
-                          final item = _items[index];
-                          final category = item.category;
-                          return ListTile(
-                            title: Text(
-                              item.productName,
-                              style: const TextStyle(
-                                fontWeight: FontWeight.w600,
+                    ListView.separated(
+                      shrinkWrap: true,
+                      physics: const NeverScrollableScrollPhysics(),
+                      itemCount: _items.length,
+                      separatorBuilder: (context, index) =>
+                          const Divider(height: 1),
+                      itemBuilder: (context, index) {
+                        final item = _items[index];
+                        final category = item.category;
+                        return ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          title: Text(
+                            item.productName,
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          subtitle: Text(
+                            '${category != null && category.isNotEmpty ? '$category • ' : ''}Qty: ${item.quantity} × ${item.price.toStringAsFixed(2)}\n'
+                            'GST: ${_formatGstRate(item.gst)} (${item.gstAmount.toStringAsFixed(2)})',
+                          ),
+                          isThreeLine: true,
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                item.total.toStringAsFixed(2),
+                                style: textTheme.titleSmall?.copyWith(
+                                  fontWeight: FontWeight.bold,
+                                ),
                               ),
-                            ),
-                            subtitle: Text(
-                              '${category != null && category.isNotEmpty ? '$category • ' : ''}Qty: ${item.quantity} × ${item.price.toStringAsFixed(2)}\n'
-                              'GST: ${_formatGstRate(item.gst)} (${item.gstAmount.toStringAsFixed(2)})',
-                            ),
-                            isThreeLine: true,
-                            trailing: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Text(
-                                  item.total.toStringAsFixed(2),
-                                  style: textTheme.titleSmall?.copyWith(
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
-                                IconButton(
-                                  icon: const Icon(Icons.delete_outline),
-                                  tooltip: 'Remove item',
-                                  onPressed: () => _removeItem(index),
-                                ),
-                              ],
-                            ),
-                          );
-                        },
-                      ),
+                              IconButton(
+                                icon: const Icon(Icons.delete_outline),
+                                tooltip: 'Remove item',
+                                onPressed: () => _removeItem(index),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
                     ),
-                  const SizedBox(height: 16),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 14,
-                    ),
-                    decoration: BoxDecoration(
-                      color: colorScheme.primaryContainer,
-                      borderRadius: BorderRadius.circular(12),
-                    ),
+                  const Divider(height: 24),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 6),
                     child: Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
@@ -1044,14 +1095,13 @@ class _InvoiceDetailScreenState extends State<InvoiceDetailScreen> {
                           'Grand Total',
                           style: textTheme.titleMedium?.copyWith(
                             fontWeight: FontWeight.w600,
-                            color: colorScheme.onPrimaryContainer,
                           ),
                         ),
                         Text(
                           _grandTotal.toStringAsFixed(2),
                           style: textTheme.titleLarge?.copyWith(
                             fontWeight: FontWeight.bold,
-                            color: colorScheme.onPrimaryContainer,
+                            color: colorScheme.primary,
                           ),
                         ),
                       ],
